@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text.Json;
 using VoxCable.Audio;
 using VoxCable.Dsp;
@@ -42,6 +44,10 @@ public sealed class AppSettings
     public bool RemoteDeckEnabled { get; set; } = false;
     public int RemoteDeckPort { get; set; } = 8765;
     public bool RemoteDeckAllowLan { get; set; } = false;
+    public string RemoteDeckPin { get; set; } = string.Empty;
+
+    public static string GenerateRemoteDeckPin() =>
+        RandomNumberGenerator.GetInt32(100000, 1000000).ToString("D6", CultureInfo.InvariantCulture);
 
     // Complete atomic DSP snapshot
     public DspParamSnapshot Dsp { get; set; } = new();
@@ -103,6 +109,12 @@ public sealed class AppSettings
     {
         LatencyMs = Math.Clamp(LatencyMs, 15, 120);
         RemoteDeckPort = Math.Clamp(RemoteDeckPort, 1024, 65535);
+        if (string.IsNullOrWhiteSpace(RemoteDeckPin) ||
+            RemoteDeckPin.Length != 6 ||
+            !RemoteDeckPin.All(char.IsAsciiDigit))
+        {
+            RemoteDeckPin = GenerateRemoteDeckPin();
+        }
         Dsp ??= new DspParamSnapshot();
         CustomPresets ??= new List<CustomPresetData>();
 

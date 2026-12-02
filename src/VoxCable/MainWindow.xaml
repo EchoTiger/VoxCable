@@ -848,6 +848,20 @@
                                         <Button Grid.Column="4" Content="Open" Style="{StaticResource SecondaryButtonStyle}" Click="OpenDeckBrowserButton_Click" />
                                     </Grid>
 
+                                    <Grid Margin="0,0,0,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="8" />
+                                            <ColumnDefinition Width="96" />
+                                            <ColumnDefinition Width="6" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="Pairing PIN:" FontSize="11" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" />
+                                        <TextBox Grid.Column="2" x:Name="RemoteDeckPinText" IsReadOnly="True" Text="------" FontWeight="Bold" HorizontalContentAlignment="Center" Padding="6,4" />
+                                        <Button Grid.Column="4" Content="Copy PIN" Style="{StaticResource SecondaryButtonStyle}" Click="CopyDeckPinButton_Click" />
+                                    </Grid>
+
                                     <TextBlock FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap"
                                                Text="Open the URL on any browser, phone, or tablet to control Mute, Bypass, Hold-to-Bleep, Voice Presets, and Soundboard Pads over live WebSockets." />
                                 </StackPanel>

@@ -1419,6 +1419,7 @@ public partial class MainWindow : Window
             RemoteDeckEnabledBox.IsChecked = _settings.RemoteDeckEnabled;
             RemoteDeckAllowLanBox.IsChecked = _settings.RemoteDeckAllowLan;
             RemoteDeckPortBox.Text = _settings.RemoteDeckPort.ToString(CultureInfo.InvariantCulture);
+            RemoteDeckPinText.Text = _settings.RemoteDeckPin;
         }
         finally
         {
@@ -1499,8 +1500,15 @@ public partial class MainWindow : Window
 
         try
         {
-            string url = _remoteDeck.Start(_settings.RemoteDeckPort, _settings.RemoteDeckAllowLan);
+            _settings.Sanitize();
+            string url = _remoteDeck.Start(_settings.RemoteDeckPort, _settings.RemoteDeckAllowLan, _settings.RemoteDeckPin);
+            if (!string.Equals(_settings.RemoteDeckPin, _remoteDeck.PairingPin, StringComparison.Ordinal))
+            {
+                _settings.RemoteDeckPin = _remoteDeck.PairingPin;
+                ScheduleDebouncedSave();
+            }
             RemoteDeckUrlText.Text = url;
+            RemoteDeckPinText.Text = _remoteDeck.PairingPin;
             RemoteDeckClientsText.Text = "0 connected";
             HideError();
         }
@@ -1519,6 +1527,17 @@ public partial class MainWindow : Window
         if (_remoteDeck.IsRunning && !string.IsNullOrWhiteSpace(_remoteDeck.ActiveUrl))
         {
             Clipboard.SetText(_remoteDeck.ActiveUrl);
+        }
+    }
+
+    private void CopyDeckPinButton_Click(object sender, RoutedEventArgs e)
+    {
+        string pin = _remoteDeck.IsRunning && !string.IsNullOrWhiteSpace(_remoteDeck.PairingPin)
+            ? _remoteDeck.PairingPin
+            : _settings.RemoteDeckPin;
+        if (!string.IsNullOrWhiteSpace(pin))
+        {
+            Clipboard.SetText(pin);
         }
     }
 

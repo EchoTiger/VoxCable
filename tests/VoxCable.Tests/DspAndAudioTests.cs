@@ -379,9 +379,139 @@ public class DspAndAudioTests
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
         string html = await http.GetStringAsync(url);
         Assert.Contains("VOXCABLE", html);
+        Assert.Contains("onpointercancel", html);
+        Assert.Contains("pinOverlay", html);
 
         string json = await http.GetStringAsync(url + "api/state");
         Assert.Contains("Airhorn", json);
+    }
+
+    [Fact]
+    public async Task RemoteDeckServer_EnforcesPinAuthOriginCheckAndWsFraming()
+    {
+        int port = 19765 + Random.Shared.Next(0, 1000);
+        var received = new List<RemoteDeckCommand>();
+        var state = new RemoteDeckState(true, false, false, false, "Clean", new[] { "Clean" }, new[] { "Airhorn" });
+        using var server = new RemoteDeckServer(() => state, cmd => { lock (received) received.Add(cmd); });
+        string url = server.Start(port, allowLan: false);
+
+        Assert.Equal(6, server.PairingPin.Length);
+        Assert.All(server.PairingPin, c => Assert.True(char.IsAsciiDigit(c)));
+
+        var cookies = new System.Net.CookieContainer();
+        using var handler = new HttpClientHandler { CookieContainer = cookies };
+        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+
+        // 1. Unauthenticated POST /api/command -> 401
+        using (var unauthResp = await http.PostAsync(url + "api/command",
+            new StringContent("""{"action":"toggleMute"}""", System.Text.Encoding.UTF8, "application/json")))
+        {
+            Assert.Equal(System.Net.HttpStatusCode.Unauthorized, unauthResp.StatusCode);
+        }
+
+        // 2. Cross-origin POST /api/command even with valid PIN -> 403 (CSWSH/CSRF protection)
+        using (var badOriginReq = new HttpRequestMessage(HttpMethod.Post, url + "api/command"))
+        {
+            badOriginReq.Headers.Add("X-VoxCable-Pin", server.PairingPin);
+            badOriginReq.Headers.Add("Origin", "https://evil.example.com");
+            badOriginReq.Content = new StringContent("""{"action":"toggleMute"}""", System.Text.Encoding.UTF8, "application/json");
+            using var badOriginResp = await http.SendAsync(badOriginReq);
+            Assert.Equal(System.Net.HttpStatusCode.Forbidden, badOriginResp.StatusCode);
+        }
+
+        // 3. Authenticate via POST /api/auth -> receives HttpOnly; SameSite=Strict cookie
+        using (var authReq = new HttpRequestMessage(HttpMethod.Post, url + "api/auth"))
+        {
+            authReq.Headers.Add("X-VoxCable-Pin", server.PairingPin);
+            authReq.Headers.Add("Origin", url.TrimEnd('/'));
+            using var authResp = await http.SendAsync(authReq);
+            Assert.Equal(System.Net.HttpStatusCode.OK, authResp.StatusCode);
+            Assert.True(authResp.Headers.TryGetValues("Set-Cookie", out var setCookies));
+            string setCookie = string.Join(";", setCookies);
+            Assert.Contains("HttpOnly", setCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("SameSite=Strict", setCookie, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 4. Session cookie authorizes subsequent POST /api/command
+        using (var cmdResp = await http.PostAsync(url + "api/command",
+            new StringContent("""{"action":"toggleMute"}""", System.Text.Encoding.UTF8, "application/json")))
+        {
+            Assert.Equal(System.Net.HttpStatusCode.OK, cmdResp.StatusCode);
+        }
+
+        // 5. WebSocket /ws without PIN fails; cross-origin /ws fails; valid ?pin= connects,
+        //    handles multi-frame (>4096 bytes) message, concurrent BroadcastState, and enforces 64 KB limit.
+        var wsBase = new Uri(url.Replace("http://", "ws://", StringComparison.OrdinalIgnoreCase) + "ws");
+
+        using (var unauthWs = new System.Net.WebSockets.ClientWebSocket())
+        {
+            await Assert.ThrowsAsync<System.Net.WebSockets.WebSocketException>(
+                () => unauthWs.ConnectAsync(wsBase, CancellationToken.None));
+        }
+
+        using (var evilOriginWs = new System.Net.WebSockets.ClientWebSocket())
+        {
+            evilOriginWs.Options.SetRequestHeader("Origin", "https://attacker.example");
+            await Assert.ThrowsAsync<System.Net.WebSockets.WebSocketException>(
+                () => evilOriginWs.ConnectAsync(new Uri($"{wsBase}?pin={server.PairingPin}"), CancellationToken.None));
+        }
+
+        using (var ws = new System.Net.WebSockets.ClientWebSocket())
+        {
+            ws.Options.SetRequestHeader("Origin", url.TrimEnd('/'));
+            await ws.ConnectAsync(new Uri($"{wsBase}?pin={server.PairingPin}"), CancellationToken.None);
+
+            // Receive initial state
+            var recvBuf = new byte[8192];
+            var initRes = await ws.ReceiveAsync(recvBuf, CancellationToken.None);
+            Assert.True(initRes.Count > 0);
+
+            // Fire concurrent broadcasts to verify per-client SemaphoreSlim serialization
+            var broadcastTasks = Enumerable.Range(0, 12).Select(_ => Task.Run(() => server.BroadcastState())).ToArray();
+            await Task.WhenAll(broadcastTasks);
+
+            // Send multi-frame message exceeding 4096 bytes (split across 2 frames)
+            string longPreset = new string('P', 5000);
+            byte[] payload = System.Text.Encoding.UTF8.GetBytes($"{{\"action\":\"applyPreset\",\"value\":\"{longPreset}\"}}");
+            int half = payload.Length / 2;
+            await ws.SendAsync(new ArraySegment<byte>(payload, 0, half), System.Net.WebSockets.WebSocketMessageType.Text, endOfMessage: false, CancellationToken.None);
+            await ws.SendAsync(new ArraySegment<byte>(payload, half, payload.Length - half), System.Net.WebSockets.WebSocketMessageType.Text, endOfMessage: true, CancellationToken.None);
+
+            // Wait briefly for server to process multi-frame command
+            var deadline = DateTime.UtcNow.AddSeconds(2);
+            while (DateTime.UtcNow < deadline)
+            {
+                lock (received)
+                {
+                    if (received.Any(c => c.Action == "applyPreset" && c.Value == longPreset)) break;
+                }
+                await Task.Delay(25);
+            }
+            lock (received)
+            {
+                Assert.Contains(received, c => c.Action == "applyPreset" && c.Value == longPreset);
+            }
+
+            // Send oversized message (> 64 KB) -> server must close with PolicyViolation
+            byte[] oversized = new byte[70 * 1024];
+            Array.Fill(oversized, (byte)'A');
+            await ws.SendAsync(oversized, System.Net.WebSockets.WebSocketMessageType.Text, endOfMessage: true, CancellationToken.None);
+
+            // Drain any queued broadcasts until close frame arrives
+            System.Net.WebSockets.WebSocketReceiveResult? closeRes = null;
+            using var drainCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            while (!drainCts.IsCancellationRequested && ws.State == System.Net.WebSockets.WebSocketState.Open)
+            {
+                var r = await ws.ReceiveAsync(recvBuf, drainCts.Token);
+                if (r.MessageType == System.Net.WebSockets.WebSocketMessageType.Close)
+                {
+                    closeRes = r;
+                    break;
+                }
+            }
+            Assert.NotNull(closeRes);
+            Assert.Equal(System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation, closeRes!.CloseStatus);
+        }
     }
 
     [Fact]
